@@ -1,5 +1,5 @@
-use std::sync::Arc;
 use poise::serenity_prelude as serenity;
+use std::sync::Arc;
 use tracing::{error, info, warn};
 
 use crate::config::Config;
@@ -16,9 +16,7 @@ pub async fn run(
 ) -> Result<(), AppError> {
     let framework_options = poise::FrameworkOptions {
         commands: commands::all(),
-        event_handler: |framework, event| {
-            Box::pin(events::handle_event(framework, event))
-        },
+        event_handler: |framework, event| Box::pin(events::handle_event(framework, event)),
         on_error: |error| Box::pin(handle_framework_error(error)),
         pre_command: |ctx| {
             Box::pin(async move {
@@ -143,6 +141,13 @@ pub async fn run(
         }
     });
 
+    let ticket_http = client.http.clone();
+    let ticket_db = db.clone();
+    let ticket_owner_id = config.owner_id;
+    tokio::spawn(async move {
+        crate::ticket_monitor::run(ticket_http, ticket_db, ticket_owner_id).await;
+    });
+
     info!("Connecting to Discord gateway...");
     client.start().await.map_err(AppError::Discord)?;
 
@@ -160,9 +165,7 @@ async fn handle_framework_error(error: poise::FrameworkError<'_, AppData, Error>
                 ctx.command().name,
                 ctx.author().id
             );
-            let _ = ctx
-                .say(format!("❌ **Command Error**: {error}"))
-                .await;
+            let _ = ctx.say(format!("❌ **Command Error**: {error}")).await;
         }
         poise::FrameworkError::CommandCheckFailed { error, ctx, .. } => {
             if let Some(err) = error {

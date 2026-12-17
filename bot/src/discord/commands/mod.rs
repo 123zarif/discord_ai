@@ -5,6 +5,7 @@ pub mod claim;
 pub mod individual_actions;
 pub mod instagram;
 pub mod kc;
+pub mod kichole;
 pub mod km;
 pub mod movie;
 pub mod movielist;
@@ -25,6 +26,7 @@ pub fn all() -> Vec<poise::Command<AppData, Error>> {
         claim::claim(),
         action::action(),
         kc::kc(),
+        kichole::kichole(),
         km::km(),
         anime::anime(),
         watchlist::watchlist(),

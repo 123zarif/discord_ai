@@ -7,6 +7,7 @@ pub mod embeddings;
 mod error;
 pub mod instagram;
 pub mod syncplay;
+pub mod ticket_monitor;
 
 use std::sync::Arc;
 use tracing::{error, info};
@@ -20,8 +21,8 @@ use crate::error::{DbError, Result};
 #[tokio::main]
 async fn main() {
     let default_filter = "info";
-    let env_filter = EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| EnvFilter::new(default_filter));
+    let env_filter =
+        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(default_filter));
 
     tracing_subscriber::registry()
         .with(env_filter)
