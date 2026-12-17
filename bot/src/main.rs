@@ -6,7 +6,6 @@ mod discord;
 pub mod embeddings;
 mod error;
 pub mod instagram;
-pub mod syncplay;
 pub mod ticket_monitor;
 
 use std::sync::Arc;

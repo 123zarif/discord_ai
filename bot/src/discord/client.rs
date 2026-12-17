@@ -52,16 +52,16 @@ pub async fn run(
         .setup(move |ctx, ready, framework| {
             Box::pin(async move {
                 let commands = &framework.options().commands;
+                let empty_cmds: &[poise::Command<AppData, Error>] = &[];
 
-                // 1. Register commands globally (updates all servers and DMs)
-                if let Err(e) = poise::builtins::register_globally(ctx, commands).await {
-                    error!("Failed to register slash commands globally: {e:?}");
+                // 1. Clear global commands so they don't duplicate or linger in Discord's global cache
+                if let Err(e) = poise::builtins::register_globally(ctx, empty_cmds).await {
+                    warn!("Failed to clear global slash commands: {e:?}");
                 } else {
-                    info!("Successfully registered slash commands globally");
+                    info!("Cleared global slash commands to avoid cache/duplicates");
                 }
 
-                // 2. Clear any lingering guild-scoped commands in all servers to eliminate duplicates
-                let empty_cmds: &[poise::Command<AppData, Error>] = &[];
+                // 2. Register commands directly per-guild so updates are instantly available
                 let mut guild_ids: Vec<serenity::model::id::GuildId> =
                     ready.guilds.iter().map(|g| g.id).collect();
 
@@ -72,10 +72,10 @@ pub async fn run(
                 }
 
                 for guild_id in guild_ids {
-                    if let Err(e) = poise::builtins::register_in_guild(ctx, empty_cmds, guild_id).await {
-                        warn!("Failed to clear legacy guild slash commands in server {guild_id}: {e:?}");
+                    if let Err(e) = poise::builtins::register_in_guild(ctx, commands, guild_id).await {
+                        error!("Failed to register slash commands in server {guild_id}: {e:?}");
                     } else {
-                        info!("Cleared guild-scoped slash commands for server {guild_id} to prevent duplicates");
+                        info!("Instantly registered guild slash commands for server {guild_id}");
                     }
                 }
 
@@ -84,27 +84,11 @@ pub async fn run(
                     .build()
                     .unwrap_or_default();
 
-                let syncplay_config = crate::syncplay::SyncplayClientConfig {
-                    host: config_for_app.syncplay_host.clone(),
-                    username: config_for_app.syncplay_bot_name.clone(),
-                    room: config_for_app.syncplay_default_room.clone(),
-                    password: config_for_app.syncplay_password.clone(),
-                };
-
-                let syncplay_bridge = crate::syncplay::start_syncplay_bridge(
-                    syncplay_config,
-                    config_for_app.syncplay_channel_id,
-                    db_for_app.clone(),
-                    ctx.http.clone(),
-                )
-                .await;
-
                 Ok(AppData {
                     config: config_for_app,
                     db: db_for_app,
                     http,
                     embeddings: embeddings_for_app,
-                    syncplay: Arc::new(syncplay_bridge),
                 })
             })
         })

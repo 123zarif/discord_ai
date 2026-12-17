@@ -24,22 +24,6 @@ pub async fn handle_event(
                 return Ok(());
             }
 
-            // Syncplay chat relay: check if this message is in the bound Syncplay channel
-            let data = framework.user_data().await;
-            if let Some(bound_channel) = data.syncplay.get_bound_channel_id() {
-                if new_message.channel_id.get() == bound_channel {
-                    let author_name = new_message
-                        .author
-                        .global_name
-                        .as_deref()
-                        .unwrap_or(&new_message.author.name);
-
-                    if let Err(e) = data.syncplay.send_discord_chat(author_name, &new_message.content).await {
-                        tracing::warn!("Failed to relay Discord message to Syncplay: {e}");
-                    }
-                }
-            }
-
             trace!(
                 "Message received from user {} in channel {}: length {}",
                 new_message.author.id,
@@ -55,11 +39,10 @@ pub async fn handle_event(
         }
         serenity::FullEvent::GuildCreate { guild, is_new } => {
             if is_new.unwrap_or(false) {
-                // Ensure no lingering guild-scoped commands create duplicates in newly joined servers
-                let empty_cmds: &[poise::Command<AppData, Error>] = &[];
+                // Register guild-scoped commands immediately when joining a new server
                 let _ = poise::builtins::register_in_guild(
                     framework.serenity_context,
-                    empty_cmds,
+                    &framework.options().commands,
                     guild.id,
                 )
                 .await;
