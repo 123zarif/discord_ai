@@ -10,12 +10,13 @@ use serenity::{
     http::Http,
     model::id::{ChannelId, UserId},
 };
+use tokio::sync::Notify;
 use tracing::{debug, error, info, warn};
 
 use crate::db::Database;
 
-pub const DEFAULT_API_URL: &str =
-    "https://api.kichole.com/inventory/api/shows?movieId=644a3bb9-0dca-4b45-87b4-f86c90936dc5";
+pub const DEFAULT_API_BASE: &str = "https://api.kichole.com/inventory/api/shows";
+pub const DEFAULT_MOVIE_ID: &str = "644a3bb9-0dca-4b45-87b4-f86c90936dc5";
 pub const DEFAULT_TARGET_DATE: &str = "2026-12-20";
 pub const DEFAULT_VENUE_ID: &str = "9dfeb55a-5db5-48a1-b54b-312b94be94b6";
 pub const DEFAULT_INTERVAL_SECS: u64 = 30;
@@ -23,9 +24,21 @@ pub const DEFAULT_INTERVAL_SECS: u64 = 30;
 pub const SETTING_CHANNEL_ID: &str = "kichole_discord_channel_id";
 pub const SETTING_TARGET_DATE: &str = "kichole_target_date";
 pub const SETTING_INTERVAL_SECS: &str = "kichole_check_interval_secs";
+pub const SETTING_MOVIE_ID: &str = "kichole_movie_id";
+pub const SETTING_VENUE_ID: &str = "kichole_venue_id";
+pub const SETTING_ENABLED: &str = "kichole_monitor_enabled";
 const MAX_HISTORY_ENTRIES: usize = 20;
 
 static CHECK_HISTORY: OnceLock<Mutex<VecDeque<CheckLogEntry>>> = OnceLock::new();
+static MONITOR_WAKEUP: OnceLock<Notify> = OnceLock::new();
+
+fn wakeup_notify() -> &'static Notify {
+    MONITOR_WAKEUP.get_or_init(Notify::new)
+}
+
+pub fn notify_monitor_wakeup() {
+    wakeup_notify().notify_one();
+}
 
 #[derive(Debug, Clone)]
 pub struct CheckLogEntry {
@@ -58,7 +71,7 @@ pub struct Pricing {
 
 #[derive(Debug, Clone)]
 pub struct MonitorConfig {
-    pub api_url: String,
+    pub movie_id: String,
     pub target_date: String,
     pub target_venue: String,
     pub interval_secs: u64,
@@ -66,8 +79,8 @@ pub struct MonitorConfig {
 
 impl MonitorConfig {
     pub fn from_env() -> Self {
-        let api_url =
-            std::env::var("KICHOLE_API_URL").unwrap_or_else(|_| DEFAULT_API_URL.to_string());
+        let movie_id =
+            std::env::var("KICHOLE_MOVIE_ID").unwrap_or_else(|_| DEFAULT_MOVIE_ID.to_string());
         let target_date =
             std::env::var("KICHOLE_TARGET_DATE").unwrap_or_else(|_| DEFAULT_TARGET_DATE.to_string());
         let target_venue =
@@ -79,11 +92,15 @@ impl MonitorConfig {
             .unwrap_or(DEFAULT_INTERVAL_SECS);
 
         Self {
-            api_url,
+            movie_id,
             target_date,
             target_venue,
             interval_secs,
         }
+    }
+
+    pub fn api_url(&self) -> String {
+        format!("{DEFAULT_API_BASE}?movieId={}", self.movie_id)
     }
 }
 
@@ -143,7 +160,7 @@ pub async fn fetch_matching_shows(
     config: &MonitorConfig,
 ) -> anyhow::Result<Vec<Show>> {
     let response = client
-        .get(&config.api_url)
+        .get(config.api_url())
         .header("Accept", "application/json")
         .send()
         .await?
@@ -201,22 +218,84 @@ pub async fn resolve_interval_secs(db: &Database) -> u64 {
         .unwrap_or(DEFAULT_INTERVAL_SECS)
 }
 
+pub async fn resolve_movie_id(db: &Database) -> String {
+    if let Ok(Some(raw)) = db.get_setting(SETTING_MOVIE_ID).await {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+
+    std::env::var("KICHOLE_MOVIE_ID")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| DEFAULT_MOVIE_ID.to_string())
+}
+
+pub async fn resolve_venue_id(db: &Database) -> String {
+    if let Ok(Some(raw)) = db.get_setting(SETTING_VENUE_ID).await {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+
+    std::env::var("KICHOLE_VENUE_ID")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| DEFAULT_VENUE_ID.to_string())
+}
+
+pub async fn is_monitor_enabled(db: &Database) -> bool {
+    match db.get_setting(SETTING_ENABLED).await {
+        Ok(Some(raw)) => !matches!(raw.trim().to_lowercase().as_str(), "false" | "0" | "off"),
+        _ => true,
+    }
+}
+
 pub async fn run(discord_http: std::sync::Arc<Http>, db: Database, owner_id: UserId) {
     let mut config = MonitorConfig::from_env();
     let client = build_http_client();
     let mut previously_available = HashSet::<String>::new();
     let mut warned_missing_channel = false;
+    let mut logged_paused = false;
     let mut last_error_message: Option<String> = None;
 
+    config.movie_id = resolve_movie_id(&db).await;
+    config.target_venue = resolve_venue_id(&db).await;
     config.target_date = resolve_target_date(&db).await;
     config.interval_secs = resolve_interval_secs(&db).await;
 
     info!(
-        "Starting Kichole monitor for date={} venue={} interval={}s",
-        config.target_date, config.target_venue, config.interval_secs
+        "Starting Kichole monitor for movie={} date={} venue={} interval={}s",
+        config.movie_id, config.target_date, config.target_venue, config.interval_secs
     );
 
     loop {
+        let current_movie = resolve_movie_id(&db).await;
+        if current_movie != config.movie_id {
+            info!(
+                "Kichole movie ID changed: {} -> {}",
+                config.movie_id, current_movie
+            );
+            config.movie_id = current_movie;
+            previously_available.clear();
+            last_error_message = None;
+        }
+
+        let current_venue = resolve_venue_id(&db).await;
+        if current_venue != config.target_venue {
+            info!(
+                "Kichole venue ID changed: {} -> {}",
+                config.target_venue, current_venue
+            );
+            config.target_venue = current_venue;
+            previously_available.clear();
+            last_error_message = None;
+        }
+
         let current_date = resolve_target_date(&db).await;
         if current_date != config.target_date {
             info!(
@@ -225,6 +304,7 @@ pub async fn run(discord_http: std::sync::Arc<Http>, db: Database, owner_id: Use
             );
             config.target_date = current_date;
             previously_available.clear();
+            last_error_message = None;
         }
 
         let current_interval = resolve_interval_secs(&db).await;
@@ -235,6 +315,19 @@ pub async fn run(discord_http: std::sync::Arc<Http>, db: Database, owner_id: Use
             );
             config.interval_secs = current_interval;
         }
+
+        if !is_monitor_enabled(&db).await {
+            if !logged_paused {
+                info!("Kichole monitor is paused (/kichole stop)");
+                logged_paused = true;
+            }
+            tokio::select! {
+                _ = wakeup_notify().notified() => {}
+                _ = tokio::time::sleep(Duration::from_secs(config.interval_secs)) => {}
+            }
+            continue;
+        }
+        logged_paused = false;
 
         match resolve_target_channel(&db).await {
             Some(channel_id) => {
@@ -292,7 +385,10 @@ pub async fn run(discord_http: std::sync::Arc<Http>, db: Database, owner_id: Use
             }
         }
 
-        tokio::time::sleep(Duration::from_secs(config.interval_secs)).await;
+        tokio::select! {
+            _ = wakeup_notify().notified() => {}
+            _ = tokio::time::sleep(Duration::from_secs(config.interval_secs)) => {}
+        }
     }
 }
 

@@ -1,33 +1,101 @@
 use chrono::NaiveDate;
 use poise::serenity_prelude as serenity;
+use uuid::Uuid;
 
 use crate::discord::{Context, Error};
 use crate::ticket_monitor::{
-    build_http_client, fetch_matching_shows, format_pricing, is_show_available, recent_history,
-    resolve_target_date, MonitorConfig, DEFAULT_INTERVAL_SECS, DEFAULT_TARGET_DATE,
-    SETTING_CHANNEL_ID, SETTING_INTERVAL_SECS, SETTING_TARGET_DATE,
+    build_http_client, fetch_matching_shows, format_pricing, is_show_available,
+    notify_monitor_wakeup, recent_history, resolve_interval_secs, resolve_movie_id,
+    resolve_target_date, resolve_venue_id, MonitorConfig, DEFAULT_INTERVAL_SECS, DEFAULT_MOVIE_ID,
+    DEFAULT_TARGET_DATE, DEFAULT_VENUE_ID, SETTING_CHANNEL_ID, SETTING_ENABLED,
+    SETTING_INTERVAL_SECS, SETTING_MOVIE_ID, SETTING_TARGET_DATE, SETTING_VENUE_ID,
 };
 
 /// Check Kichole ticket availability or configure ticket alert notifications.
 #[poise::command(
     slash_command,
-    subcommands("check", "date", "interval", "history", "channel"),
+    subcommands(
+        "start",
+        "stop",
+        "check",
+        "date",
+        "movie",
+        "venue",
+        "interval",
+        "history",
+        "channel"
+    ),
     subcommand_required
 )]
 pub async fn kichole(_ctx: Context<'_>) -> Result<(), Error> {
     Ok(())
 }
 
-/// Immediately check Kichole ticket availability for the configured venue and date.
+/// Start (or resume) the background Kichole ticket monitor.
+#[poise::command(slash_command)]
+pub async fn start(ctx: Context<'_>) -> Result<(), Error> {
+    ctx.defer_ephemeral().await?;
+
+    let db = &ctx.data().db;
+    db.set_setting(SETTING_ENABLED, "true").await?;
+    notify_monitor_wakeup();
+
+    let movie_id = resolve_movie_id(db).await;
+    let venue_id = resolve_venue_id(db).await;
+    let target_date = resolve_target_date(db).await;
+    let interval_secs = resolve_interval_secs(db).await;
+
+    ctx.send(
+        poise::CreateReply::default()
+            .content(format!(
+                "▶️ **Kichole monitor started**\n\
+                🎬 Movie: `{movie_id}`\n\
+                📍 Venue: `{venue_id}`\n\
+                📅 Date: `{target_date}`\n\
+                ⏱️ Interval: `{interval_secs}s`"
+            ))
+            .ephemeral(true),
+    )
+    .await?;
+
+    Ok(())
+}
+
+/// Stop (pause) the background Kichole ticket monitor.
+#[poise::command(slash_command)]
+pub async fn stop(ctx: Context<'_>) -> Result<(), Error> {
+    ctx.defer_ephemeral().await?;
+
+    ctx.data()
+        .db
+        .set_setting(SETTING_ENABLED, "false")
+        .await?;
+
+    ctx.send(
+        poise::CreateReply::default()
+            .content("⏹️ **Kichole monitor stopped.** Run `/kichole start` to resume.")
+            .ephemeral(true),
+    )
+    .await?;
+
+    Ok(())
+}
+
+/// Immediately check Kichole ticket availability for the configured venue, movie, and date.
 #[poise::command(slash_command)]
 pub async fn check(
     ctx: Context<'_>,
     #[description = "Optional date override (YYYY-MM-DD)"] date: Option<String>,
+    #[description = "Optional movie ID override (UUID)"] movie_id: Option<String>,
+    #[description = "Optional venue ID override (UUID)"] venue_id: Option<String>,
 ) -> Result<(), Error> {
     ctx.defer().await?;
 
+    let db = &ctx.data().db;
     let mut config = MonitorConfig::from_env();
-    config.target_date = resolve_target_date(&ctx.data().db).await;
+    config.movie_id = resolve_movie_id(db).await;
+    config.target_venue = resolve_venue_id(db).await;
+    config.target_date = resolve_target_date(db).await;
 
     if let Some(d) = date {
         let trimmed = d.trim();
@@ -41,14 +109,37 @@ pub async fn check(
         }
     }
 
+    if let Some(m) = movie_id {
+        let trimmed = m.trim();
+        if !trimmed.is_empty() {
+            if Uuid::parse_str(trimmed).is_err() {
+                ctx.say("❌ Invalid movie ID format. Expected a UUID.").await?;
+                return Ok(());
+            }
+            config.movie_id = trimmed.to_string();
+        }
+    }
+
+    if let Some(v) = venue_id {
+        let trimmed = v.trim();
+        if !trimmed.is_empty() {
+            if Uuid::parse_str(trimmed).is_err() {
+                ctx.say("❌ Invalid venue ID format. Expected a UUID.").await?;
+                return Ok(());
+            }
+            config.target_venue = trimmed.to_string();
+        }
+    }
+
     let client = build_http_client();
     let shows = fetch_matching_shows(&client, &config).await?;
 
     let mut lines = vec![
         "🎟️ **KICHOLE TICKET MONITOR**".to_string(),
+        format!("🎬 Movie: `{}`", config.movie_id),
         format!("📅 Date: `{}`", config.target_date),
         format!("📍 Venue: `{}`", config.target_venue),
-        format!("🎬 Shows found: **{}**", shows.len()),
+        format!("🎞️ Shows found: **{}**", shows.len()),
         String::new(),
     ];
 
@@ -114,12 +205,11 @@ pub async fn date_set(
         .db
         .set_setting(SETTING_TARGET_DATE, trimmed)
         .await?;
+    notify_monitor_wakeup();
 
     ctx.send(
         poise::CreateReply::default()
-            .content(format!(
-                "📅 Kichole target date updated to `{trimmed}` (takes effect on the next check cycle)."
-            ))
+            .content(format!("📅 Kichole target date updated to `{trimmed}`."))
             .ephemeral(true),
     )
     .await?;
@@ -139,6 +229,130 @@ pub async fn date_get(ctx: Context<'_>) -> Result<(), Error> {
         (Some(d), _) => format!("📅 Target date: `{d}` (database)"),
         (None, Some(d)) => format!("📅 Target date: `{d}` (.env)"),
         (None, None) => format!("📅 Target date: `{DEFAULT_TARGET_DATE}` (default)"),
+    };
+
+    ctx.send(poise::CreateReply::default().content(text).ephemeral(true))
+        .await?;
+
+    Ok(())
+}
+
+/// View or change the movie ID monitored on Kichole.
+#[poise::command(
+    slash_command,
+    subcommands("movie_set", "movie_get"),
+    subcommand_required
+)]
+pub async fn movie(_ctx: Context<'_>) -> Result<(), Error> {
+    Ok(())
+}
+
+/// Change the Kichole movie ID (UUID).
+#[poise::command(slash_command, rename = "set")]
+pub async fn movie_set(
+    ctx: Context<'_>,
+    #[description = "Kichole movie UUID"] movie_id: String,
+) -> Result<(), Error> {
+    ctx.defer_ephemeral().await?;
+
+    let trimmed = movie_id.trim();
+    if Uuid::parse_str(trimmed).is_err() {
+        ctx.send(
+            poise::CreateReply::default()
+                .content("❌ Invalid movie ID. Expected a UUID (e.g. `644a3bb9-0dca-4b45-87b4-f86c90936dc5`).")
+                .ephemeral(true),
+        )
+        .await?;
+        return Ok(());
+    }
+
+    ctx.data().db.set_setting(SETTING_MOVIE_ID, trimmed).await?;
+    notify_monitor_wakeup();
+
+    ctx.send(
+        poise::CreateReply::default()
+            .content(format!("🎬 Kichole movie ID updated to `{trimmed}`."))
+            .ephemeral(true),
+    )
+    .await?;
+
+    Ok(())
+}
+
+/// View the currently monitored Kichole movie ID.
+#[poise::command(slash_command, rename = "get")]
+pub async fn movie_get(ctx: Context<'_>) -> Result<(), Error> {
+    ctx.defer_ephemeral().await?;
+
+    let db_val = ctx.data().db.get_setting(SETTING_MOVIE_ID).await?;
+    let env_val = std::env::var("KICHOLE_MOVIE_ID").ok();
+
+    let text = match (db_val, env_val) {
+        (Some(m), _) => format!("🎬 Movie ID: `{m}` (database)"),
+        (None, Some(m)) => format!("🎬 Movie ID: `{m}` (.env)"),
+        (None, None) => format!("🎬 Movie ID: `{DEFAULT_MOVIE_ID}` (default)"),
+    };
+
+    ctx.send(poise::CreateReply::default().content(text).ephemeral(true))
+        .await?;
+
+    Ok(())
+}
+
+/// View or change the venue ID monitored on Kichole.
+#[poise::command(
+    slash_command,
+    subcommands("venue_set", "venue_get"),
+    subcommand_required
+)]
+pub async fn venue(_ctx: Context<'_>) -> Result<(), Error> {
+    Ok(())
+}
+
+/// Change the Kichole venue ID (UUID).
+#[poise::command(slash_command, rename = "set")]
+pub async fn venue_set(
+    ctx: Context<'_>,
+    #[description = "Kichole venue UUID"] venue_id: String,
+) -> Result<(), Error> {
+    ctx.defer_ephemeral().await?;
+
+    let trimmed = venue_id.trim();
+    if Uuid::parse_str(trimmed).is_err() {
+        ctx.send(
+            poise::CreateReply::default()
+                .content("❌ Invalid venue ID. Expected a UUID (e.g. `9dfeb55a-5db5-48a1-b54b-312b94be94b6`).")
+                .ephemeral(true),
+        )
+        .await?;
+        return Ok(());
+    }
+
+    ctx.data().db.set_setting(SETTING_VENUE_ID, trimmed).await?;
+    notify_monitor_wakeup();
+
+    ctx.send(
+        poise::CreateReply::default()
+            .content(format!("📍 Kichole venue ID updated to `{trimmed}`."))
+            .ephemeral(true),
+    )
+    .await?;
+
+    Ok(())
+}
+
+/// View the currently monitored Kichole venue ID.
+#[poise::command(slash_command, rename = "get")]
+pub async fn venue_get(ctx: Context<'_>) -> Result<(), Error> {
+    ctx.defer_ephemeral().await?;
+
+    let db_val = ctx.data().db.get_setting(SETTING_VENUE_ID).await?;
+    let env_val = std::env::var("KICHOLE_VENUE_ID").ok();
+
+    let text = match (db_val, env_val) {
+        (Some(v), _) => format!("📍 Venue ID: `{v}` (database)"),
+        (None, Some(v)) => format!("📍 Venue ID: `{v}` (.env)"),
+        (None, None) => format!("📍 Venue ID: `{DEFAULT_VENUE_ID}` (default)"),
     };
 
     ctx.send(poise::CreateReply::default().content(text).ephemeral(true))
@@ -179,12 +393,11 @@ pub async fn interval_set(
         .db
         .set_setting(SETTING_INTERVAL_SECS, &seconds.to_string())
         .await?;
+    notify_monitor_wakeup();
 
     ctx.send(
         poise::CreateReply::default()
-            .content(format!(
-                "⏱️ Kichole check interval updated to `{seconds}s` (takes effect on the next cycle)."
-            ))
+            .content(format!("⏱️ Kichole check interval updated to `{seconds}s`."))
             .ephemeral(true),
     )
     .await?;
@@ -283,6 +496,7 @@ pub async fn channel_set(
     let db = &ctx.data().db;
     db.set_setting(SETTING_CHANNEL_ID, &target.id().to_string())
         .await?;
+    notify_monitor_wakeup();
 
     ctx.send(
         poise::CreateReply::default()
